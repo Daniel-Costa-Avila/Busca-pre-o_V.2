@@ -154,6 +154,16 @@ class ServerSettings(BaseSettings):
     google_drive_folder_id: str = ""
     google_drive_send_on: str = ""
 
+    # Autenticacao / autocadastro (tela de login).
+    # Dominio(s) corporativo(s) com aprovacao automatica de cadastro. Aceita lista
+    # separada por virgula. O valor eh comparado sem acentos e sem caixa, entao
+    # "colchoes.ind.br" tambem casa com "colchões.ind.br" digitado em qualquer lugar.
+    corporate_email_domains: str = "colchoes.ind.br"
+    auth_default_role: str = "operator"
+    auth_max_failed_attempts: int = 5
+    auth_lockout_minutes: int = 15
+    auth_password_reset_ttl_minutes: int = 30
+
     smtp_retry_attempts: int = 3
     smtp_retry_min_seconds: float = 1.0
     smtp_retry_max_seconds: float = 8.0
@@ -189,6 +199,21 @@ class ServerSettings(BaseSettings):
     @classmethod
     def _clamp_ui_events_interval(cls, value: int) -> int:
         return min(30, max(1, value))
+
+    @field_validator("auth_max_failed_attempts")
+    @classmethod
+    def _clamp_auth_max_failed_attempts(cls, value: int) -> int:
+        return min(20, max(3, value))
+
+    @field_validator("auth_lockout_minutes")
+    @classmethod
+    def _clamp_auth_lockout_minutes(cls, value: int) -> int:
+        return min(180, max(1, value))
+
+    @field_validator("auth_password_reset_ttl_minutes")
+    @classmethod
+    def _clamp_auth_password_reset_ttl_minutes(cls, value: int) -> int:
+        return min(180, max(5, value))
 
 
 @lru_cache(maxsize=1)

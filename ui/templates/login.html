@@ -1,0 +1,121 @@
+{% extends "base.html" %}
+
+{% block title %}Entrar - {{ system_name }}{% endblock %}
+
+{% block body %}
+<main class="view-shell auth-shell">
+    <section class="auth-card glass reveal">
+        <div class="auth-brand">
+            <div class="brand-mark" aria-hidden="true">
+                <img src="/static/company-logo.svg" alt="" class="brand-logo">
+            </div>
+            <div>
+                <p class="kicker">{{ system_name }}</p>
+                <h1>Acesso a plataforma</h1>
+                <p class="panel-note">
+                    Entre com seu e-mail e senha ou crie uma conta.
+                    {% if corporate_domains %}E-mails do dominio <strong>{{ corporate_domains }}</strong> tem acesso liberado na hora;{% endif %}
+                    os demais cadastros aguardam a aprovacao de um administrador.
+                </p>
+            </div>
+        </div>
+
+        <div class="tab-strip" role="tablist" aria-label="Formas de acesso">
+            <button type="button" class="tab-btn is-active" id="tab-btn-login" data-tab-target="tab-pane-login" role="tab" aria-selected="true">Entrar</button>
+            <button type="button" class="tab-btn" id="tab-btn-register" data-tab-target="tab-pane-register" role="tab" aria-selected="false">Criar conta</button>
+        </div>
+
+        <div id="tab-pane-login" class="tab-pane is-active" role="tabpanel" aria-labelledby="tab-btn-login">
+            <form id="login-form" class="stack" novalidate>
+                <label class="field">
+                    <span>E-mail</span>
+                    <input id="login-email" name="email" type="email" autocomplete="username" required placeholder="voce@empresa.com">
+                </label>
+                <label class="field">
+                    <span>Senha</span>
+                    <input id="login-password" name="password" type="password" autocomplete="current-password" required minlength="6" placeholder="Sua senha">
+                </label>
+                <label class="inline-toggle">
+                    <input id="login-show-password" type="checkbox" data-show-password-for="login-password">
+                    <span>Mostrar senha</span>
+                </label>
+                <div class="action-row">
+                    <button type="submit" class="btn btn-primary" id="btn-login-submit">Entrar</button>
+                </div>
+                <button type="button" id="btn-goto-forgot" class="link-btn">Esqueci minha senha</button>
+            </form>
+        </div>
+
+        <div id="tab-pane-register" class="tab-pane" role="tabpanel" aria-labelledby="tab-btn-register">
+            <form id="register-form" class="stack" novalidate>
+                <label class="field">
+                    <span>Nome completo</span>
+                    <input id="register-name" name="full_name" type="text" autocomplete="name" required placeholder="Seu nome completo">
+                </label>
+                <label class="field">
+                    <span>E-mail</span>
+                    <input id="register-email" name="email" type="email" autocomplete="email" required placeholder="voce@empresa.com">
+                </label>
+                <label class="field">
+                    <span>Senha</span>
+                    <input id="register-password" name="password" type="password" autocomplete="new-password" required minlength="8" placeholder="Minimo 8 caracteres, com letras e numeros">
+                </label>
+                <label class="field">
+                    <span>Confirmar senha</span>
+                    <input id="register-password-confirm" name="password_confirm" type="password" autocomplete="new-password" required minlength="8" placeholder="Repita a senha">
+                </label>
+                <label class="inline-toggle">
+                    <input id="register-show-password" type="checkbox" data-show-password-for="register-password,register-password-confirm">
+                    <span>Mostrar senhas</span>
+                </label>
+                <p class="field-hint">
+                    {% if corporate_domains %}E-mails do dominio <strong>{{ corporate_domains }}</strong> sao aprovados automaticamente e ja entram direto.{% endif %}
+                    Outros dominios ficam com status "pendente" ate um administrador aprovar o acesso.
+                </p>
+                <div class="action-row">
+                    <button type="submit" class="btn btn-primary" id="btn-register-submit">Criar conta</button>
+                </div>
+            </form>
+        </div>
+
+        <div id="tab-pane-forgot" class="tab-pane" role="tabpanel">
+            <form id="forgot-form" class="stack" novalidate>
+                <p class="field-hint">Informe o e-mail da sua conta. Se ele existir, enviaremos um link para redefinir a senha.</p>
+                <label class="field">
+                    <span>E-mail cadastrado</span>
+                    <input id="forgot-email" name="email" type="email" autocomplete="username" required placeholder="voce@empresa.com">
+                </label>
+                <div class="action-row">
+                    <button type="submit" class="btn btn-primary" id="btn-forgot-submit">Enviar link de redefinicao</button>
+                    <button type="button" id="btn-back-to-login" class="btn btn-ghost">Voltar para login</button>
+                </div>
+            </form>
+        </div>
+
+        <div id="tab-pane-reset" class="tab-pane" role="tabpanel">
+            <form id="reset-form" class="stack" novalidate>
+                <p class="field-hint">Defina uma nova senha para a sua conta.</p>
+                <input type="hidden" id="reset-token" value="">
+                <label class="field">
+                    <span>Nova senha</span>
+                    <input id="reset-password" name="password" type="password" autocomplete="new-password" required minlength="8" placeholder="Minimo 8 caracteres, com letras e numeros">
+                </label>
+                <label class="field">
+                    <span>Confirmar nova senha</span>
+                    <input id="reset-password-confirm" name="password_confirm" type="password" autocomplete="new-password" required minlength="8">
+                </label>
+                <div class="action-row">
+                    <button type="submit" class="btn btn-primary" id="btn-reset-submit">Redefinir senha</button>
+                    <button type="button" id="btn-cancel-reset" class="btn btn-ghost">Voltar para login</button>
+                </div>
+            </form>
+        </div>
+
+        <div id="auth-feedback" class="feedback" role="status" aria-live="polite"></div>
+    </section>
+</main>
+{% endblock %}
+
+{% block scripts %}
+<script src="/static/login.js?v={{ assets_version | default('1') }}" defer></script>
+{% endblock %}

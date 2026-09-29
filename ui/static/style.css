@@ -1623,3 +1623,58 @@ body.density-spacious .kpi-card {
         transform: translateY(0);
     }
 }
+
+/* ---- Tela de login / autocadastro ---- */
+.auth-shell {
+    min-height: calc(100vh - 2 * clamp(12px, 1.9vw, 24px));
+    display: grid;
+    place-items: center;
+}
+
+.auth-card {
+    width: min(460px, 100%);
+    padding: clamp(20px, 3vw, 30px);
+    display: grid;
+    gap: 16px;
+}
+
+.auth-brand {
+    display: flex;
+    align-items: flex-start;
+    gap: 14px;
+}
+
+.auth-brand h1 {
+    margin: 3px 0 6px;
+}
+
+.auth-brand .panel-note {
+    margin: 0;
+}
+
+.session-actions {
+    align-items: center;
+    gap: 10px;
+}
+
+#session-user-chip {
+    max-width: 260px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.admin-pending-card,
+.admin-audit-card {
+    margin: 14px 0;
+}
+
+@media (max-width: 640px) {
+    .auth-card {
+        padding: 18px;
+    }
+
+    .auth-brand {
+        flex-direction: column;
+    }
+}

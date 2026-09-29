@@ -16,8 +16,9 @@
         jobStatus: "",
         jobCreatedAtSec: 0,
     };
+    // A autenticacao em si e feita via cookie httponly (definido pelo servidor no
+    // login em /login); aqui so guardamos os dados do usuario atual para a UI.
     const adminState = {
-        sessionToken: localStorage.getItem("pm_admin_session_token") || "",
         actor: null,
     };
 
@@ -137,12 +138,8 @@
     const magaluFlagAccessToken = document.getElementById("magalu-flag-access-token");
     const magaluFlagRefreshToken = document.getElementById("magalu-flag-refresh-token");
 
-    const adminSessionStatus = document.getElementById("admin-session-status");
     const adminCurrentUser = document.getElementById("admin-current-user");
     const adminCurrentRole = document.getElementById("admin-current-role");
-    const adminLoginUsername = document.getElementById("admin-login-username");
-    const adminLoginPassword = document.getElementById("admin-login-password");
-    const btnAdminLogin = document.getElementById("btn-admin-login");
     const btnAdminLogout = document.getElementById("btn-admin-logout");
     const btnAdminRefreshUsers = document.getElementById("btn-admin-refresh-users");
     const adminNewUsername = document.getElementById("admin-new-username");
@@ -152,7 +149,12 @@
     const adminNewActive = document.getElementById("admin-new-active");
     const btnAdminCreateUser = document.getElementById("btn-admin-create-user");
     const adminUsersBody = document.getElementById("admin-users-body");
+    const adminPendingBody = document.getElementById("admin-pending-body");
     const adminFeedback = document.getElementById("admin-feedback");
+    const adminAuditList = document.getElementById("admin-audit-list");
+    const btnAdminRefreshAudit = document.getElementById("btn-admin-refresh-audit");
+    const sessionUserChip = document.getElementById("session-user-chip");
+    const btnSessionLogout = document.getElementById("btn-session-logout");
 
     function createTimelineItem(message, kind) {
         const li = document.createElement("li");
@@ -248,6 +250,23 @@
         return headers;
     }
 
+    function getCookie(name) {
+        const match = document.cookie.match(new RegExp("(?:^|; )" + name + "=([^;]*)"));
+        return match ? decodeURIComponent(match[1]) : "";
+    }
+
+    // A sessao de login (cookie httponly) autentica a chamada sozinha, mas
+    // POST/PUT/PATCH/DELETE tambem exigem o token CSRF (cookie legivel por JS,
+    // padrao double-submit) para evitar que um cookie roubado por CSRF baste.
+    function applyCsrfHeader(headers, method) {
+        const verb = String(method || "GET").toUpperCase();
+        if (verb === "POST" || verb === "PUT" || verb === "PATCH" || verb === "DELETE") {
+            const csrf = getCookie("pm_csrf");
+            if (csrf) headers["x-csrf-token"] = csrf;
+        }
+        return headers;
+    }
+
     function apiUrl(path) {
         if (!apiBase) return path;
         if (path.startsWith("http://") || path.startsWith("https://")) return path;
@@ -257,9 +276,9 @@
 
     async function apiRequest(path, options) {
         const cfg = options || {};
-        const headers = applyTokenHeaders(cfg.headers || {});
-        const response = await fetch(apiUrl(path), { ...cfg, headers });
-        return response;
+        let headers = applyTokenHeaders(cfg.headers || {});
+        headers = applyCsrfHeader(headers, cfg.method);
+        return fetch(apiUrl(path), { ...cfg, headers });
     }
 
     async function extractApiError(response) {
@@ -282,17 +301,10 @@
         return `HTTP ${response.status}`;
     }
 
-    function applyAdminSessionHeaders(headers) {
-        if (adminState.sessionToken) {
-            headers["x-user-session"] = adminState.sessionToken;
-        }
-        return headers;
-    }
-
+    // Mantido como wrapper fino: a sessao viaja no cookie httponly automaticamente;
+    // apiRequest ja cuida do header CSRF para verbos que alteram estado.
     async function adminApiRequest(path, options) {
-        const cfg = options || {};
-        const mergedHeaders = applyAdminSessionHeaders(cfg.headers || {});
-        return apiRequest(path, { ...cfg, headers: mergedHeaders });
+        return apiRequest(path, options || {});
     }
 
     function setAdminFeedback(text, kind) {
@@ -311,18 +323,43 @@
             .replaceAll("'", "&#39;");
     }
 
+    const ROLE_LABELS = { admin: "Admin", operator: "Operator", viewer: "Viewer" };
+    const ROLE_CYCLE = ["operator", "admin", "viewer"];
+    const STATUS_LABELS = { approved: "Aprovado", pending: "Pendente", blocked: "Bloqueado", rejected: "Recusado" };
+
     function syncAdminSessionUi() {
-        const isConnected = Boolean(adminState.sessionToken);
         const actor = adminState.actor || {};
-        if (adminSessionStatus) adminSessionStatus.textContent = isConnected ? "Conectado" : "Desconectado";
+        const label = actor.username ? `${actor.full_name || actor.username} (${ROLE_LABELS[actor.role] || actor.role || "-"})` : "";
+        if (sessionUserChip) sessionUserChip.textContent = label || "Sessao nao identificada";
         if (adminCurrentUser) adminCurrentUser.textContent = actor.username || "-";
-        if (adminCurrentRole) adminCurrentRole.textContent = actor.role || "-";
-        if (btnAdminLogout) btnAdminLogout.disabled = !isConnected;
+        if (adminCurrentRole) adminCurrentRole.textContent = ROLE_LABELS[actor.role] || actor.role || "-";
+    }
+
+    async function refreshCurrentUser() {
+        try {
+            const response = await apiRequest("/api/auth/me", { method: "GET" });
+            if (!response.ok) {
+                // A pagina so e servida para quem tem sessao valida; um 401 aqui
+                // normalmente significa que a sessao expirou entre uma acao e outra.
+                if (response.status === 401) {
+                    window.location.href = "/login";
+                }
+                return;
+            }
+            const data = await response.json();
+            adminState.actor = data.user || null;
+            syncAdminSessionUi();
+        } catch (error) {
+            logEvent(`Falha ao identificar sessao: ${error.message}`, "error");
+        }
     }
 
     function renderAdminUsers(users) {
         if (!adminUsersBody) return;
-        const list = Array.isArray(users) ? users : [];
+        // A fila de aprovacao pendente tem secao propria (renderPendingUsers).
+        const list = (Array.isArray(users) ? users : []).filter(function (user) {
+            return String(user.status || "") !== "pending";
+        });
         if (list.length === 0) {
             adminUsersBody.innerHTML = `
                 <tr>
@@ -336,25 +373,27 @@
             .map(function (user) {
                 const username = String(user.username || "");
                 const fullName = String(user.full_name || "");
-                const role = String(user.role || "operator");
-                const isActive = Boolean(user.is_active);
+                const role = String(user.role || "operator").toLowerCase();
+                const status = String(user.status || (user.is_active ? "approved" : "blocked"));
                 const createdAt = String(user.created_at || "-");
                 const updatedAt = String(user.updated_at || "-");
-                const statusLabel = isActive ? "Ativo" : "Inativo";
-                const toggleActiveLabel = isActive ? "Desativar" : "Ativar";
-                const toggleRoleLabel = role === "admin" ? "Tornar Operator" : "Tornar Admin";
+                const statusLabel = STATUS_LABELS[status] || status;
+                const nextRole = ROLE_CYCLE[(ROLE_CYCLE.indexOf(role) + 1) % ROLE_CYCLE.length] || "operator";
+                const blockToggle = status === "approved"
+                    ? `<button class="mini-btn" data-admin-action="block" data-username="${escapeHtml(username)}">Bloquear</button>`
+                    : `<button class="mini-btn" data-admin-action="unblock" data-username="${escapeHtml(username)}">${status === "rejected" ? "Reconsiderar" : "Desbloquear"}</button>`;
                 return `
                     <tr>
                         <td>${escapeHtml(username)}</td>
                         <td>${escapeHtml(fullName || "-")}</td>
-                        <td>${escapeHtml(role)}</td>
+                        <td>${escapeHtml(ROLE_LABELS[role] || role)}</td>
                         <td>${escapeHtml(statusLabel)}</td>
                         <td>${escapeHtml(createdAt)}</td>
                         <td>${escapeHtml(updatedAt)}</td>
                         <td>
                             <div class="mini-actions">
-                                <button class="mini-btn" data-admin-action="toggle-active" data-username="${escapeHtml(username)}" data-active="${isActive ? "1" : "0"}">${escapeHtml(toggleActiveLabel)}</button>
-                                <button class="mini-btn" data-admin-action="toggle-role" data-username="${escapeHtml(username)}" data-role="${escapeHtml(role)}">${escapeHtml(toggleRoleLabel)}</button>
+                                ${blockToggle}
+                                <button class="mini-btn" data-admin-action="cycle-role" data-username="${escapeHtml(username)}" data-role="${escapeHtml(role)}">Tornar ${escapeHtml(ROLE_LABELS[nextRole])}</button>
                                 <button class="mini-btn" data-admin-action="reset-password" data-username="${escapeHtml(username)}">Nova Senha</button>
                                 <button class="mini-btn danger" data-admin-action="delete" data-username="${escapeHtml(username)}">Excluir</button>
                             </div>
@@ -365,22 +404,57 @@
             .join("");
     }
 
-    async function refreshAdminUsers(silent) {
-        syncAdminSessionUi();
-        if (!adminState.sessionToken) {
-            if (!silent) {
-                setAdminFeedback("Conecte uma sessao admin para listar usuarios.", "info");
-            }
-            renderAdminUsers([]);
+    function renderPendingUsers(users) {
+        if (!adminPendingBody) return;
+        const list = Array.isArray(users) ? users : [];
+        if (list.length === 0) {
+            adminPendingBody.innerHTML = `<tr><td colspan="4">Nenhuma solicitacao pendente.</td></tr>`;
             return;
         }
+        adminPendingBody.innerHTML = list
+            .map(function (user) {
+                const username = String(user.username || "");
+                return `
+                    <tr>
+                        <td>${escapeHtml(user.email || username)}</td>
+                        <td>${escapeHtml(user.full_name || "-")}</td>
+                        <td>${escapeHtml(user.created_at || "-")}</td>
+                        <td>
+                            <div class="mini-actions">
+                                <button class="mini-btn" data-pending-action="approve" data-username="${escapeHtml(username)}">Aprovar</button>
+                                <button class="mini-btn danger" data-pending-action="reject" data-username="${escapeHtml(username)}">Recusar</button>
+                            </div>
+                        </td>
+                    </tr>
+                `;
+            })
+            .join("");
+    }
+
+    function renderAuditLog(entries) {
+        if (!adminAuditList) return;
+        const list = Array.isArray(entries) ? entries : [];
+        if (list.length === 0) {
+            adminAuditList.innerHTML = "<li><span>Nenhum evento registrado ainda.</span></li>";
+            return;
+        }
+        adminAuditList.innerHTML = list
+            .map(function (entry) {
+                const who = entry.actor ? escapeHtml(entry.actor) : "-";
+                const target = entry.target && entry.target !== entry.actor ? ` &rarr; ${escapeHtml(entry.target)}` : "";
+                const detail = entry.detail ? ` (${escapeHtml(entry.detail)})` : "";
+                return `<li><strong>${escapeHtml(entry.event || "-")}</strong><span>${who}${target}${detail} - ${escapeHtml(entry.ts || "")}</span></li>`;
+            })
+            .join("");
+    }
+
+    async function refreshAdminUsers(silent) {
         try {
             const response = await adminApiRequest("/api/admin/users", { method: "GET" });
-            if (response.status === 401 || response.status === 403) {
-                adminState.sessionToken = "";
-                adminState.actor = null;
-                localStorage.removeItem("pm_admin_session_token");
-                syncAdminSessionUi();
+            if (response.status === 403) {
+                renderAdminUsers([]);
+                if (!silent) setAdminFeedback("Apenas administradores podem gerenciar usuarios.", "info");
+                return;
             }
             if (!response.ok) {
                 const detail = await extractApiError(response);
@@ -400,47 +474,50 @@
         }
     }
 
-    async function adminAuthenticate() {
+    async function refreshPendingUsers() {
         try {
-            const payload = {
-                username: (adminLoginUsername && adminLoginUsername.value ? adminLoginUsername.value : "admin").trim(),
-                password: adminLoginPassword && adminLoginPassword.value ? adminLoginPassword.value : "admin123",
-            };
-            const response = await apiRequest("/api/admin/users/authenticate", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify(payload),
-            });
+            const response = await adminApiRequest("/api/admin/users/pending", { method: "GET" });
             if (!response.ok) {
-                const detail = await extractApiError(response);
-                throw new Error(detail);
+                renderPendingUsers([]);
+                return;
             }
             const data = await response.json();
-            adminState.sessionToken = String(data.session_token || "");
-            adminState.actor = data.user || null;
-            localStorage.setItem("pm_admin_session_token", adminState.sessionToken);
-            syncAdminSessionUi();
-            await refreshAdminUsers(true);
-            setAdminFeedback(`Sessao admin iniciada para ${adminState.actor && adminState.actor.username ? adminState.actor.username : "-"}.`, "success");
-            logEvent("Sessao admin iniciada.", "success");
+            renderPendingUsers(data.users || []);
         } catch (error) {
-            setAdminFeedback(`Falha ao autenticar admin: ${error.message}`, "error");
-            logEvent(`Falha ao autenticar admin: ${error.message}`, "error");
+            renderPendingUsers([]);
         }
     }
 
-    async function adminLogout() {
+    async function refreshAuditLog(silent) {
         try {
-            await adminApiRequest("/api/admin/users/logout", { method: "POST" });
+            const response = await adminApiRequest("/api/admin/audit?limit=150", { method: "GET" });
+            if (!response.ok) {
+                if (!silent) {
+                    const detail = await extractApiError(response);
+                    setAdminFeedback(`Falha ao carregar auditoria: ${detail}`, "error");
+                }
+                return;
+            }
+            const data = await response.json();
+            renderAuditLog(data.entries || []);
         } catch (error) {
-            logEvent(`Falha ao encerrar sessao admin: ${error.message}`, "error");
+            if (!silent) setAdminFeedback(`Falha ao carregar auditoria: ${error.message}`, "error");
         }
-        adminState.sessionToken = "";
-        adminState.actor = null;
-        localStorage.removeItem("pm_admin_session_token");
-        syncAdminSessionUi();
-        renderAdminUsers([]);
-        setAdminFeedback("Sessao admin encerrada.", "info");
+    }
+
+    async function refreshAdminPanel(silent) {
+        await refreshAdminUsers(silent);
+        await refreshPendingUsers();
+        await refreshAuditLog(true);
+    }
+
+    async function performLogout() {
+        try {
+            await adminApiRequest("/api/auth/logout", { method: "POST" });
+        } catch (error) {
+            // segue mesmo se a chamada falhar; o cookie local ja perdeu validade no servidor
+        }
+        window.location.href = "/login";
     }
 
     async function adminCreateUser() {
@@ -519,20 +596,30 @@
         if (!action || !username) return;
 
         try {
-            if (action === "toggle-active") {
-                const isActive = String(target.dataset.active || "") === "1";
-                await adminUpdateUser(username, { is_active: !isActive });
-                await refreshAdminUsers(true);
-                setAdminFeedback(`Usuario ${username} atualizado.`, "success");
+            if (action === "block") {
+                const confirmed = window.confirm(`Bloquear o acesso de ${username}?`);
+                if (!confirmed) return;
+                await adminApiRequestOrThrow(`/api/admin/users/${encodeURIComponent(username)}/block`, { method: "POST" });
+                await refreshAdminPanel(true);
+                setAdminFeedback(`Usuario ${username} bloqueado.`, "success");
+                logEvent(`Usuario ${username} bloqueado.`, "success");
                 return;
             }
 
-            if (action === "toggle-role") {
+            if (action === "unblock") {
+                await adminApiRequestOrThrow(`/api/admin/users/${encodeURIComponent(username)}/unblock`, { method: "POST" });
+                await refreshAdminPanel(true);
+                setAdminFeedback(`Usuario ${username} aprovado/reativado.`, "success");
+                logEvent(`Usuario ${username} aprovado/reativado.`, "success");
+                return;
+            }
+
+            if (action === "cycle-role") {
                 const role = String(target.dataset.role || "operator").toLowerCase();
-                const nextRole = role === "admin" ? "operator" : "admin";
+                const nextRole = ROLE_CYCLE[(ROLE_CYCLE.indexOf(role) + 1) % ROLE_CYCLE.length] || "operator";
                 await adminUpdateUser(username, { role: nextRole });
                 await refreshAdminUsers(true);
-                setAdminFeedback(`Perfil de ${username} alterado para ${nextRole}.`, "success");
+                setAdminFeedback(`Perfil de ${username} alterado para ${ROLE_LABELS[nextRole] || nextRole}.`, "success");
                 return;
             }
 
@@ -549,13 +636,51 @@
                 const confirmed = window.confirm(`Excluir usuario ${username}?`);
                 if (!confirmed) return;
                 await adminDeleteUser(username);
-                await refreshAdminUsers(true);
+                await refreshAdminPanel(true);
                 setAdminFeedback(`Usuario ${username} excluido.`, "success");
                 logEvent(`Usuario ${username} excluido.`, "success");
             }
         } catch (error) {
             setAdminFeedback(`Falha na operacao (${action}): ${error.message}`, "error");
             logEvent(`Falha na operacao de usuario (${action}): ${error.message}`, "error");
+        }
+    }
+
+    async function adminApiRequestOrThrow(path, options) {
+        const response = await adminApiRequest(path, options);
+        if (!response.ok) {
+            const detail = await extractApiError(response);
+            throw new Error(detail);
+        }
+        return response.json();
+    }
+
+    async function handlePendingTableClick(event) {
+        const target = event.target;
+        if (!target || !target.dataset) return;
+        const action = String(target.dataset.pendingAction || "");
+        const username = String(target.dataset.username || "");
+        if (!action || !username) return;
+
+        try {
+            if (action === "approve") {
+                await adminApiRequestOrThrow(`/api/admin/users/${encodeURIComponent(username)}/approve`, { method: "POST" });
+                await refreshAdminPanel(true);
+                setAdminFeedback(`Acesso de ${username} aprovado.`, "success");
+                logEvent(`Acesso de ${username} aprovado.`, "success");
+                return;
+            }
+            if (action === "reject") {
+                const confirmed = window.confirm(`Recusar a solicitacao de acesso de ${username}?`);
+                if (!confirmed) return;
+                await adminApiRequestOrThrow(`/api/admin/users/${encodeURIComponent(username)}/reject`, { method: "POST" });
+                await refreshAdminPanel(true);
+                setAdminFeedback(`Solicitacao de ${username} recusada.`, "success");
+                logEvent(`Solicitacao de ${username} recusada.`, "success");
+            }
+        } catch (error) {
+            setAdminFeedback(`Falha na operacao (${action}): ${error.message}`, "error");
+            logEvent(`Falha na operacao de aprovacao (${action}): ${error.message}`, "error");
         }
     }
 
@@ -1778,7 +1903,7 @@
         await refreshWhatsAppSettings();
         await refreshDriveSettings();
         await refreshMarketplaceCredentials();
-        await refreshAdminUsers(true);
+        await refreshAdminPanel(true);
         await refreshDaily();
         await refreshLatestOutput();
         await refreshManualLatest();
@@ -1870,15 +1995,20 @@
         if (btnSaveMagaluCredentials) {
             btnSaveMagaluCredentials.addEventListener("click", saveMagaluCredentials);
         }
-        if (btnAdminLogin) {
-            btnAdminLogin.addEventListener("click", adminAuthenticate);
-        }
         if (btnAdminLogout) {
-            btnAdminLogout.addEventListener("click", adminLogout);
+            btnAdminLogout.addEventListener("click", performLogout);
+        }
+        if (btnSessionLogout) {
+            btnSessionLogout.addEventListener("click", performLogout);
         }
         if (btnAdminRefreshUsers) {
             btnAdminRefreshUsers.addEventListener("click", function () {
-                refreshAdminUsers(false);
+                refreshAdminPanel(false);
+            });
+        }
+        if (btnAdminRefreshAudit) {
+            btnAdminRefreshAudit.addEventListener("click", function () {
+                refreshAuditLog(false);
             });
         }
         if (btnAdminCreateUser) {
@@ -1886,6 +2016,9 @@
         }
         if (adminUsersBody) {
             adminUsersBody.addEventListener("click", handleAdminTableClick);
+        }
+        if (adminPendingBody) {
+            adminPendingBody.addEventListener("click", handlePendingTableClick);
         }
     }
 
@@ -1897,6 +2030,7 @@
         bindMarketplaceTabs();
         syncAdminSessionUi();
         bindEvents();
+        refreshCurrentUser();
         if (btnDownloadInputExample) {
             btnDownloadInputExample.href = withToken("/download/input-example");
         }

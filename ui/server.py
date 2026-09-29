@@ -196,6 +196,26 @@ def _normalized_default_admin_username(raw: str) -> str:
 
 DEFAULT_ADMIN_USERNAME = _normalized_default_admin_username(DEFAULT_ADMIN_USERNAME_RAW)
 
+# ---- Autenticacao / autocadastro (tela de login) ----
+# Dominio(s) corporativo(s) com aprovacao automatica. Aceita lista separada por
+# virgula/ponto-e-virgula. A comparacao normaliza acentos e caixa dos dois lados,
+# entao nao importa se aqui ou no e-mail do usuario aparece "colchões" ou "colchoes".
+CORPORATE_EMAIL_DOMAINS_RAW = (
+    _env_str("CORPORATE_EMAIL_DOMAINS", "")
+    or _env_str("CORPORATE_EMAIL_DOMAIN", "")
+    or SERVER_SETTINGS.corporate_email_domains
+)
+AUTH_DEFAULT_ROLE = (_env_str("AUTH_DEFAULT_ROLE", SERVER_SETTINGS.auth_default_role) or "operator").strip().lower()
+if AUTH_DEFAULT_ROLE not in {"admin", "operator", "viewer"}:
+    AUTH_DEFAULT_ROLE = "operator"
+AUTH_MAX_FAILED_ATTEMPTS = max(3, _env_int("AUTH_MAX_FAILED_ATTEMPTS", SERVER_SETTINGS.auth_max_failed_attempts))
+AUTH_LOCKOUT_MINUTES = max(1, _env_int("AUTH_LOCKOUT_MINUTES", SERVER_SETTINGS.auth_lockout_minutes))
+AUTH_PASSWORD_RESET_TTL_MINUTES = max(5, _env_int("AUTH_PASSWORD_RESET_TTL_MINUTES", SERVER_SETTINGS.auth_password_reset_ttl_minutes))
+SESSION_COOKIE_NAME = "pm_session"
+CSRF_COOKIE_NAME = "pm_csrf"
+CSRF_HEADER = "x-csrf-token"
+AUDIT_LOG_FILE = RUNS_DIR / "access_audit_log.jsonl"
+
 app = FastAPI()
 _cors_origins_raw = _env_str("CORS_ORIGINS", "")
 _cors_origins = [origin.strip() for origin in _cors_origins_raw.split(",") if origin.strip()]
@@ -315,6 +335,30 @@ class AdminUpdateUserPayload(BaseModel):
     new_password: str | None = None
 
 
+class AdminApprovalActionPayload(BaseModel):
+    role: str | None = None
+
+
+class AuthRegisterPayload(BaseModel):
+    full_name: str
+    email: str
+    password: str
+
+
+class AuthLoginPayload(BaseModel):
+    email: str
+    password: str
+
+
+class AuthForgotPasswordPayload(BaseModel):
+    email: str
+
+
+class AuthResetPasswordPayload(BaseModel):
+    token: str
+    new_password: str
+
+
 class MagaluCredentialsPayload(BaseModel):
     api_key: str | None = None
     api_key_id: str | None = None
@@ -371,6 +415,10 @@ _admin_users_lock = Lock()
 _admin_users: dict[str, dict[str, Any]] = {}
 _admin_sessions_lock = Lock()
 _admin_sessions: dict[str, dict[str, Any]] = {}
+
+_audit_lock = Lock()
+_login_rate_lock = Lock()
+_login_rate_buckets: dict[str, list[float]] = {}
 
 _marketplace_lock = Lock()
 _precos_import_log_lock = Lock()
@@ -1038,12 +1086,180 @@ def _new_password(password: str) -> tuple[str, str]:
     return _hash_password(password, salt_hex), salt_hex
 
 
+def _hash_token(raw: str) -> str:
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _normalize_email(raw: str | None) -> str:
+    return str(raw or "").strip().lower()
+
+
+def _normalize_domain(raw: str | None) -> str:
+    """Minuscula, remove acentos e um eventual '@' inicial, para comparar dominios
+    sem depender de como o dominio foi digitado (com ou sem acentuacao)."""
+    text = str(raw or "").strip().lower().lstrip("@")
+    normalized = unicodedata.normalize("NFKD", text)
+    return "".join(ch for ch in normalized if not unicodedata.combining(ch))
+
+
+def _corporate_domains() -> set[str]:
+    parts = re.split(r"[,;\s]+", CORPORATE_EMAIL_DOMAINS_RAW or "")
+    return {_normalize_domain(part) for part in parts if part.strip()}
+
+
+def _email_domain(email: str) -> str:
+    email = _normalize_email(email)
+    if "@" not in email:
+        return ""
+    return _normalize_domain(email.rsplit("@", 1)[-1])
+
+
+def _email_matches_corporate_domain(email: str) -> bool:
+    domain = _email_domain(email)
+    return bool(domain) and domain in _corporate_domains()
+
+
+def _client_ip(request: Request | None) -> str | None:
+    if request is None:
+        return None
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    return request.client.host if request.client else None
+
+
+def _rate_limited(key: str, limit: int, window_seconds: float) -> bool:
+    now = _now_ts()
+    with _login_rate_lock:
+        bucket = _login_rate_buckets.setdefault(key, [])
+        cutoff = now - window_seconds
+        while bucket and bucket[0] < cutoff:
+            bucket.pop(0)
+        if len(bucket) >= limit:
+            return True
+        bucket.append(now)
+        return False
+
+
+def _append_audit(event: str, actor: str | None = None, target: str | None = None, detail: str = "", request: Request | None = None) -> None:
+    entry = {
+        "ts": datetime.now().isoformat(timespec="seconds"),
+        "event": event,
+        "actor": actor,
+        "target": target,
+        "detail": detail,
+        "ip": _client_ip(request),
+    }
+    try:
+        with _audit_lock:
+            AUDIT_LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+            with AUDIT_LOG_FILE.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def _read_audit_tail(limit: int) -> list[dict[str, Any]]:
+    if not AUDIT_LOG_FILE.exists():
+        return []
+    try:
+        lines = AUDIT_LOG_FILE.read_text(encoding="utf-8").splitlines()
+    except Exception:
+        return []
+    out: list[dict[str, Any]] = []
+    for line in reversed(lines[-max(limit, 1):]):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            out.append(json.loads(line))
+        except Exception:
+            continue
+    return out
+
+
+def _send_plain_email(recipients: list[str], subject: str, body: str) -> tuple[str, str | None]:
+    """Envio simples de e-mail em texto puro (reset de senha, notificacoes de
+    aprovacao). Best-effort: nunca levanta excecao, so reporta status/erro."""
+    if not EMAIL_ENABLED:
+        return "SKIPPED", "Envio de e-mail desativado (EMAIL_ENABLED=false)."
+    clean_recipients = [r for r in (recipients or []) if r and "@" in r]
+    if not clean_recipients:
+        return "SKIPPED", "Sem destinatarios validos."
+    if not SMTP_HOST or not SMTP_SENDER:
+        return "SKIPPED", "SMTP nao configurado."
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = SMTP_SENDER
+    msg["To"] = ", ".join(clean_recipients)
+    msg.set_content(body)
+    try:
+        if SMTP_USE_SSL:
+            with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=20, context=ssl.create_default_context()) as server:
+                if SMTP_USER and SMTP_PASSWORD:
+                    server.login(SMTP_USER, SMTP_PASSWORD)
+                server.send_message(msg)
+        else:
+            with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=20) as server:
+                if SMTP_USE_TLS:
+                    server.starttls(context=ssl.create_default_context())
+                if SMTP_USER and SMTP_PASSWORD:
+                    server.login(SMTP_USER, SMTP_PASSWORD)
+                server.send_message(msg)
+        return "SENT", None
+    except Exception as exc:
+        return "FAILED", f"{type(exc).__name__}: {exc}"
+
+
+def _notify_admins_pending_registration(record: dict[str, Any]) -> None:
+    with _admin_users_lock:
+        admin_emails = [
+            str(u.get("email") or u.get("username") or "")
+            for u in _admin_users.values()
+            if str(u.get("role") or "").lower() == "admin" and str(u.get("status") or "approved") == "approved"
+        ]
+    admin_emails = [e for e in admin_emails if e and "@" in e]
+    if not admin_emails:
+        return
+    created_at = record.get("created_at") or _now_ts()
+    body = (
+        f"Novo cadastro aguardando aprovacao no {RESULT_SYSTEM_NAME}.\n\n"
+        f"Nome: {record.get('full_name') or '-'}\n"
+        f"E-mail: {record.get('email') or record.get('username')}\n"
+        f"Solicitado em: {datetime.fromtimestamp(float(created_at)).isoformat(timespec='seconds')}\n\n"
+        "Acesse o painel de Administracao para aprovar ou recusar este acesso."
+    )
+    _send_plain_email(admin_emails, f"{EMAIL_SUBJECT_PREFIX} Novo cadastro pendente de aprovacao", body)
+
+
+def _notify_user_approved(record: dict[str, Any]) -> None:
+    email = record.get("email") or record.get("username")
+    if not email or "@" not in str(email):
+        return
+    body = (
+        f"Ola {record.get('full_name') or ''},\n\n"
+        f"Seu acesso ao {RESULT_SYSTEM_NAME} foi aprovado. Voce ja pode entrar com seu e-mail e senha."
+    )
+    _send_plain_email([str(email)], f"{EMAIL_SUBJECT_PREFIX} Acesso aprovado", body)
+
+
 def _public_user(record: dict[str, Any]) -> dict[str, Any]:
+    locked_until = record.get("locked_until")
+    approved_at = record.get("approved_at")
+    last_login_at = record.get("last_login_at")
     return {
         "username": record.get("username"),
+        "email": record.get("email"),
         "full_name": record.get("full_name"),
         "role": record.get("role"),
+        "status": record.get("status") or ("approved" if record.get("is_active", True) else "blocked"),
         "is_active": bool(record.get("is_active", True)),
+        "failed_attempts": int(record.get("failed_attempts") or 0),
+        "locked_until": datetime.fromtimestamp(float(locked_until)).isoformat(timespec="seconds") if locked_until else None,
+        "approved_by": record.get("approved_by"),
+        "approved_at": datetime.fromtimestamp(float(approved_at)).isoformat(timespec="seconds") if approved_at else None,
+        "last_login_at": datetime.fromtimestamp(float(last_login_at)).isoformat(timespec="seconds") if last_login_at else None,
+        "self_registered": bool(record.get("self_registered", False)),
         "created_at": datetime.fromtimestamp(float(record.get("created_at") or _now_ts())).isoformat(timespec="seconds"),
         "updated_at": datetime.fromtimestamp(float(record.get("updated_at") or _now_ts())).isoformat(timespec="seconds"),
     }
@@ -1061,12 +1277,26 @@ def _load_users() -> None:
         key = str(username).strip().lower()
         if not key:
             continue
-        normalized[key] = payload
+        record = dict(payload)
+        record["username"] = key
+        record.setdefault("email", key if "@" in key else None)
+        is_active = bool(record.get("is_active", True))
+        record.setdefault("status", "approved" if is_active else "blocked")
+        record["is_active"] = str(record.get("status")) == "approved"
+        record.setdefault("failed_attempts", 0)
+        record.setdefault("locked_until", None)
+        record.setdefault("approved_by", None)
+        record.setdefault("approved_at", None)
+        record.setdefault("last_login_at", None)
+        record.setdefault("reset_token_hash", None)
+        record.setdefault("reset_token_expires", None)
+        record.setdefault("self_registered", False)
+        record.setdefault("domain_auto_approved", False)
+        normalized[key] = record
 
     has_active_admin = any(
-        str(payload.get("role") or "").strip().lower() == "admin" and bool(payload.get("is_active", True))
+        str(payload.get("role") or "").strip().lower() == "admin" and str(payload.get("status") or "approved") == "approved"
         for payload in normalized.values()
-        if isinstance(payload, dict)
     )
 
     if not has_active_admin:
@@ -1074,36 +1304,166 @@ def _load_users() -> None:
         now = _now_ts()
         normalized[DEFAULT_ADMIN_USERNAME] = {
             "username": DEFAULT_ADMIN_USERNAME,
+            "email": None,
             "full_name": DEFAULT_ADMIN_FULL_NAME,
             "role": "admin",
             "is_active": True,
+            "status": "approved",
             "password_hash": hash_value,
             "salt": salt_hex,
             "created_at": now,
             "updated_at": now,
+            "approved_by": "sistema",
+            "approved_at": now,
+            "failed_attempts": 0,
+            "locked_until": None,
+            "last_login_at": None,
+            "reset_token_hash": None,
+            "reset_token_expires": None,
+            "self_registered": False,
+            "domain_auto_approved": False,
         }
     _admin_users = normalized
     _write_json(USERS_FILE, _admin_users)
 
 
-def _admin_actor(request: Request, require_admin: bool = True) -> tuple[dict[str, Any] | None, JSONResponse | None]:
-    token = str(request.headers.get(ADMIN_SESSION_HEADER) or "").strip()
+def _find_user_by_identifier(identifier: str) -> dict[str, Any] | None:
+    key = _normalize_email(identifier)
+    if not key:
+        return None
+    with _admin_users_lock:
+        user = _admin_users.get(key)
+        if user:
+            return user
+        for candidate in _admin_users.values():
+            if str(candidate.get("email") or "").lower() == key:
+                return candidate
+    return None
+
+
+def _authenticate_user(identifier: str, password: str, request: Request | None = None) -> tuple[dict[str, Any] | None, JSONResponse | None]:
+    user = _find_user_by_identifier(identifier)
+    if not user:
+        _append_audit("login_failed", actor=identifier, detail="usuario nao encontrado", request=request)
+        return None, JSONResponse({"error": "Credenciais invalidas."}, status_code=401)
+
+    username = user["username"]
+    status = str(user.get("status") or "approved")
+    if status == "pending":
+        _append_audit("login_blocked", actor=username, detail="cadastro pendente", request=request)
+        return None, JSONResponse({"error": "Cadastro aguardando aprovacao de um administrador."}, status_code=403)
+    if status in {"blocked", "rejected"}:
+        _append_audit("login_blocked", actor=username, detail=f"status={status}", request=request)
+        return None, JSONResponse({"error": "Acesso bloqueado. Contate um administrador."}, status_code=403)
+
+    locked_until = float(user.get("locked_until") or 0)
+    if locked_until > _now_ts():
+        remaining_min = max(1, int((locked_until - _now_ts()) // 60) + 1)
+        return None, JSONResponse(
+            {"error": f"Conta temporariamente bloqueada por tentativas incorretas. Tente novamente em {remaining_min} min."},
+            status_code=423,
+        )
+
+    expected = str(user.get("password_hash") or "")
+    salt = str(user.get("salt") or "")
+    valid = bool(expected and salt and secrets.compare_digest(_hash_password(password, salt), expected))
+
+    with _admin_users_lock:
+        current = _admin_users.get(username)
+        if current is None:
+            return None, JSONResponse({"error": "Credenciais invalidas."}, status_code=401)
+        if not valid:
+            attempts = int(current.get("failed_attempts") or 0) + 1
+            locked_now = attempts >= AUTH_MAX_FAILED_ATTEMPTS
+            current["failed_attempts"] = 0 if locked_now else attempts
+            if locked_now:
+                current["locked_until"] = _now_ts() + AUTH_LOCKOUT_MINUTES * 60
+            current["updated_at"] = _now_ts()
+            _admin_users[username] = current
+            _write_json(USERS_FILE, _admin_users)
+            if locked_now:
+                _append_audit("account_locked", actor=username, detail=f"{AUTH_MAX_FAILED_ATTEMPTS} tentativas incorretas", request=request)
+            else:
+                _append_audit("login_failed", actor=username, detail=f"tentativa {attempts}/{AUTH_MAX_FAILED_ATTEMPTS}", request=request)
+            return None, JSONResponse({"error": "Credenciais invalidas."}, status_code=401)
+
+        current["failed_attempts"] = 0
+        current["locked_until"] = None
+        current["last_login_at"] = _now_ts()
+        current["updated_at"] = _now_ts()
+        _admin_users[username] = current
+        _write_json(USERS_FILE, _admin_users)
+        result = dict(current)
+
+    _append_audit("login_success", actor=username, request=request)
+    return result, None
+
+
+def _session_token_from_request(request: Request) -> str:
+    header_token = str(request.headers.get(ADMIN_SESSION_HEADER) or "").strip()
+    if header_token:
+        return header_token
+    return str(request.cookies.get(SESSION_COOKIE_NAME) or "").strip()
+
+
+def _new_session_for(username: str) -> dict[str, Any]:
+    token = secrets.token_urlsafe(32)
+    csrf = secrets.token_urlsafe(24)
+    expires_in = USER_SESSION_TTL_SECONDS
+    with _admin_sessions_lock:
+        _admin_sessions[token] = {
+            "username": username,
+            "csrf": csrf,
+            "expires_at": _now_ts() + expires_in,
+        }
+    return {"token": token, "csrf": csrf, "expires_in": expires_in}
+
+
+def _set_session_cookies(response, token: str, csrf: str, expires_in: int) -> None:
+    secure = APP_PUBLIC_BASE_URL.lower().startswith("https://")
+    response.set_cookie(SESSION_COOKIE_NAME, token, max_age=expires_in, httponly=True, samesite="lax", secure=secure, path="/")
+    response.set_cookie(CSRF_COOKIE_NAME, csrf, max_age=expires_in, httponly=False, samesite="lax", secure=secure, path="/")
+
+
+def _clear_session_cookies(response) -> None:
+    response.delete_cookie(SESSION_COOKIE_NAME, path="/")
+    response.delete_cookie(CSRF_COOKIE_NAME, path="/")
+
+
+def _valid_session_user(request: Request) -> dict[str, Any] | None:
+    token = _session_token_from_request(request)
     if not token:
-        return None, JSONResponse({"error": "Sessao admin ausente."}, status_code=401)
+        return None
+    with _admin_sessions_lock:
+        session = _admin_sessions.get(token)
+    if not session or float(session.get("expires_at") or 0) <= _now_ts():
+        return None
+    username = str(session.get("username") or "").strip().lower()
+    with _admin_users_lock:
+        user = _admin_users.get(username)
+    if not user or not user.get("is_active") or str(user.get("status") or "approved") != "approved":
+        return None
+    return user
+
+
+def _admin_actor(request: Request, require_admin: bool = True) -> tuple[dict[str, Any] | None, JSONResponse | None]:
+    token = _session_token_from_request(request)
+    if not token:
+        return None, JSONResponse({"error": "Sessao ausente. Faca login."}, status_code=401)
     with _admin_sessions_lock:
         session = _admin_sessions.get(token)
     if not session:
-        return None, JSONResponse({"error": "Sessao admin invalida."}, status_code=401)
+        return None, JSONResponse({"error": "Sessao invalida."}, status_code=401)
     if float(session.get("expires_at") or 0) <= _now_ts():
         with _admin_sessions_lock:
             _admin_sessions.pop(token, None)
-        return None, JSONResponse({"error": "Sessao admin expirada."}, status_code=401)
+        return None, JSONResponse({"error": "Sessao expirada. Faca login novamente."}, status_code=401)
 
     username = str(session.get("username") or "").strip().lower()
     with _admin_users_lock:
         actor = _admin_users.get(username)
-    if not actor or not actor.get("is_active"):
-        return None, JSONResponse({"error": "Usuario inativo."}, status_code=403)
+    if not actor or not actor.get("is_active") or str(actor.get("status") or "approved") != "approved":
+        return None, JSONResponse({"error": "Usuario inativo ou bloqueado."}, status_code=403)
     if require_admin and str(actor.get("role") or "").lower() != "admin":
         return None, JSONResponse({"error": "Permissao negada."}, status_code=403)
     return actor, None
@@ -1392,7 +1752,21 @@ def _public_daily_schedule() -> dict[str, Any]:
     }
 
 
+PUBLIC_API_PATHS = {
+    "/api/health",
+    "/api/auth/login",
+    "/api/auth/register",
+    "/api/auth/forgot-password",
+    "/api/auth/reset-password",
+    "/api/auth/me",
+    "/api/admin/users/authenticate",  # alias legado, mesmo fluxo publico de login
+}
+PUBLIC_HTML_PATHS = {"/login"}
+
+
 def _is_public_path(path: str) -> bool:
+    if path in PUBLIC_API_PATHS or path in PUBLIC_HTML_PATHS:
+        return True
     return path == "/api/health" or path.startswith("/static") or path == "/favicon.ico"
 
 
@@ -1418,15 +1792,46 @@ def _assets_version() -> str:
 
 
 @app.middleware("http")
-async def token_auth_middleware(request: Request, call_next):
-    if not API_TOKEN or _is_public_path(request.url.path):
+async def auth_gate_middleware(request: Request, call_next):
+    """Porta de entrada unica da plataforma.
+
+    - Paginas HTML (tudo fora de /api/*, exceto /login): exigem sessao de usuario
+      valida (cookie httponly). O antigo API_TOKEN compartilhado, sozinho, nao abre
+      mais o painel — isso fecha o buraco de seguranca de um link/token vazado dar
+      acesso a quem nao tem cadastro aprovado.
+    - Rotas /api/*: aceitam sessao de usuario OU o API_TOKEN via header
+      Authorization/`?api_token=` (mantido para integracoes/automacoes existentes,
+      ex.: tools/pm_client.py, cloud_relay).
+    - Requisicoes que alteram estado (POST/PUT/PATCH/DELETE) autenticadas por
+      sessao de usuario tambem exigem o header x-csrf-token (double-submit cookie),
+      para que um cookie de sessao roubado por CSRF nao baste.
+    """
+    path = request.url.path
+    if _is_public_path(path):
         return await call_next(request)
-    provided_token = _extract_token(request)
-    if provided_token and secrets.compare_digest(provided_token, API_TOKEN):
+
+    session_user = _valid_session_user(request)
+    api_token_ok = False
+    if not session_user and API_TOKEN:
+        provided_token = _extract_token(request)
+        api_token_ok = bool(provided_token and secrets.compare_digest(provided_token, API_TOKEN))
+
+    if path.startswith("/api/"):
+        if not session_user and not api_token_ok:
+            return JSONResponse({"error": "Nao autenticado. Faca login."}, status_code=401)
+        if session_user and request.method.upper() in {"POST", "PUT", "PATCH", "DELETE"}:
+            token = _session_token_from_request(request)
+            with _admin_sessions_lock:
+                session = _admin_sessions.get(token) or {}
+            expected_csrf = str(session.get("csrf") or "")
+            provided_csrf = str(request.headers.get(CSRF_HEADER) or "")
+            if not expected_csrf or not provided_csrf or not secrets.compare_digest(provided_csrf, expected_csrf):
+                return JSONResponse({"error": "Token CSRF invalido. Atualize a pagina e tente novamente."}, status_code=403)
         return await call_next(request)
-    if request.url.path.startswith("/api/"):
-        return JSONResponse({"error": "Nao autorizado."}, status_code=401)
-    return HTMLResponse("Acesso nao autorizado.", status_code=401)
+
+    if not session_user:
+        return RedirectResponse(url="/login", status_code=303)
+    return await call_next(request)
 
 
 def _terminate_process(proc: subprocess.Popen[str]) -> None:
@@ -3151,37 +3556,323 @@ def api_marketplace_credentials_magalu(payload: MagaluCredentialsPayload, reques
     return JSONResponse({"provider": "magalu", "updated_fields": sorted(updates.keys()), "credentials": _magalu_payload(request)})
 
 
-@app.post("/api/admin/users/authenticate")
-def api_admin_authenticate(payload: AdminAuthenticatePayload):
-    username = str(payload.username or "").strip().lower()
+def _login_response(user: dict[str, Any]) -> JSONResponse:
+    session = _new_session_for(user["username"])
+    response = JSONResponse({
+        "session_token": session["token"],
+        "csrf_token": session["csrf"],
+        "expires_in_seconds": session["expires_in"],
+        "user": _public_user(user),
+    })
+    _set_session_cookies(response, session["token"], session["csrf"], session["expires_in"])
+    return response
+
+
+def _logout_response(request: Request) -> JSONResponse:
+    token = _session_token_from_request(request)
+    if token:
+        with _admin_sessions_lock:
+            actor_username = (_admin_sessions.get(token) or {}).get("username")
+            _admin_sessions.pop(token, None)
+        if actor_username:
+            _append_audit("logout", actor=actor_username, request=request)
+    response = JSONResponse({"status": "ok"})
+    _clear_session_cookies(response)
+    return response
+
+
+@app.post("/api/auth/register")
+def api_auth_register(payload: AuthRegisterPayload, request: Request):
+    ip = _client_ip(request) or "unknown"
+    if _rate_limited(f"register:{ip}", limit=8, window_seconds=600):
+        return JSONResponse({"error": "Muitas tentativas de cadastro. Aguarde alguns minutos e tente novamente."}, status_code=429)
+
+    full_name = str(payload.full_name or "").strip()
+    email = _normalize_email(payload.email)
     password = str(payload.password or "")
+
+    if len(full_name) < 2:
+        return JSONResponse({"error": "Informe seu nome completo."}, status_code=400)
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+        return JSONResponse({"error": "Informe um e-mail valido."}, status_code=400)
+    if len(password) < 8 or not re.search(r"[A-Za-z]", password) or not re.search(r"\d", password):
+        return JSONResponse({"error": "A senha deve ter ao menos 8 caracteres, incluindo letras e numeros."}, status_code=400)
+
     with _admin_users_lock:
-        user = _admin_users.get(username)
-    if not user:
-        return JSONResponse({"error": "Credenciais invalidas."}, status_code=401)
-    if not user.get("is_active"):
-        return JSONResponse({"error": "Usuario inativo."}, status_code=403)
+        exists = email in _admin_users or any(str(u.get("email") or "").lower() == email for u in _admin_users.values())
+        if exists:
+            return JSONResponse({"error": "Ja existe um cadastro com este e-mail."}, status_code=409)
 
-    expected = str(user.get("password_hash") or "")
-    salt = str(user.get("salt") or "")
-    if not expected or not salt or not secrets.compare_digest(_hash_password(password, salt), expected):
-        return JSONResponse({"error": "Credenciais invalidas."}, status_code=401)
+        auto_approved = _email_matches_corporate_domain(email)
+        hash_value, salt_hex = _new_password(password)
+        now = _now_ts()
+        record = {
+            "username": email,
+            "email": email,
+            "full_name": full_name,
+            "role": AUTH_DEFAULT_ROLE,
+            "is_active": bool(auto_approved),
+            "status": "approved" if auto_approved else "pending",
+            "password_hash": hash_value,
+            "salt": salt_hex,
+            "created_at": now,
+            "updated_at": now,
+            "approved_by": "sistema (dominio corporativo)" if auto_approved else None,
+            "approved_at": now if auto_approved else None,
+            "failed_attempts": 0,
+            "locked_until": None,
+            "last_login_at": None,
+            "reset_token_hash": None,
+            "reset_token_expires": None,
+            "self_registered": True,
+            "domain_auto_approved": auto_approved,
+        }
+        _admin_users[email] = record
+        _write_json(USERS_FILE, _admin_users)
 
-    token = secrets.token_urlsafe(32)
-    expires_in = USER_SESSION_TTL_SECONDS
+    _append_audit(
+        "register",
+        actor=email,
+        target=email,
+        detail="auto-aprovado (dominio corporativo)" if auto_approved else "pendente de aprovacao",
+        request=request,
+    )
+
+    if auto_approved:
+        return _login_response(record)
+
+    _notify_admins_pending_registration(record)
+    return JSONResponse({
+        "status": "pending",
+        "message": "Cadastro recebido. Um administrador precisa aprovar seu acesso antes do primeiro login.",
+    })
+
+
+@app.post("/api/auth/login")
+def api_auth_login(payload: AuthLoginPayload, request: Request):
+    ip = _client_ip(request) or "unknown"
+    if _rate_limited(f"login:{ip}", limit=30, window_seconds=300):
+        return JSONResponse({"error": "Muitas tentativas de login. Aguarde alguns minutos e tente novamente."}, status_code=429)
+    user, error = _authenticate_user(payload.email, payload.password, request)
+    if error:
+        return error
+    return _login_response(user)
+
+
+@app.post("/api/auth/logout")
+def api_auth_logout(request: Request):
+    return _logout_response(request)
+
+
+@app.get("/api/auth/me")
+def api_auth_me(request: Request):
+    actor, error = _admin_actor(request, require_admin=False)
+    if error:
+        return error
+    token = _session_token_from_request(request)
     with _admin_sessions_lock:
-        _admin_sessions[token] = {"username": username, "expires_at": _now_ts() + expires_in}
+        session = _admin_sessions.get(token) or {}
+    return JSONResponse({"user": _public_user(actor), "csrf_token": session.get("csrf") or ""})
 
-    return JSONResponse({"session_token": token, "expires_in_seconds": expires_in, "user": _public_user(user)})
+
+@app.post("/api/auth/forgot-password")
+def api_auth_forgot_password(payload: AuthForgotPasswordPayload, request: Request):
+    ip = _client_ip(request) or "unknown"
+    generic = JSONResponse({"status": "ok", "message": "Se o e-mail estiver cadastrado, enviaremos instrucoes de redefinicao."})
+    if _rate_limited(f"forgot:{ip}", limit=6, window_seconds=600):
+        return generic
+
+    email = _normalize_email(payload.email)
+    with _admin_users_lock:
+        user = _admin_users.get(email)
+        if not user:
+            user = next((u for u in _admin_users.values() if str(u.get("email") or "").lower() == email), None)
+        if not user or str(user.get("status") or "approved") != "approved":
+            return generic
+        raw_token = secrets.token_urlsafe(32)
+        user["reset_token_hash"] = _hash_token(raw_token)
+        user["reset_token_expires"] = _now_ts() + AUTH_PASSWORD_RESET_TTL_MINUTES * 60
+        user["updated_at"] = _now_ts()
+        target_username = user["username"]
+        target_email = user.get("email") or user["username"]
+        _admin_users[target_username] = user
+        _write_json(USERS_FILE, _admin_users)
+
+    base_url = APP_PUBLIC_BASE_URL.strip() or str(request.base_url).rstrip("/")
+    reset_link = f"{base_url}/login?mode=reset&token={raw_token}"
+    body = (
+        f"Recebemos uma solicitacao para redefinir sua senha no {RESULT_SYSTEM_NAME}.\n\n"
+        f"Se foi voce, clique no link abaixo (valido por {AUTH_PASSWORD_RESET_TTL_MINUTES} minutos):\n\n"
+        f"{reset_link}\n\n"
+        "Se voce nao solicitou, apenas ignore este e-mail."
+    )
+    _send_plain_email([str(target_email)], f"{EMAIL_SUBJECT_PREFIX} Redefinicao de senha", body)
+    _append_audit("password_reset_requested", actor=target_username, target=target_username, request=request)
+    return generic
+
+
+@app.post("/api/auth/reset-password")
+def api_auth_reset_password(payload: AuthResetPasswordPayload, request: Request):
+    token = str(payload.token or "").strip()
+    new_password = str(payload.new_password or "")
+    if not token:
+        return JSONResponse({"error": "Token invalido."}, status_code=400)
+    if len(new_password) < 8 or not re.search(r"[A-Za-z]", new_password) or not re.search(r"\d", new_password):
+        return JSONResponse({"error": "A senha deve ter ao menos 8 caracteres, incluindo letras e numeros."}, status_code=400)
+
+    token_hash = _hash_token(token)
+    with _admin_users_lock:
+        target_key = None
+        for key, user in _admin_users.items():
+            stored_hash = user.get("reset_token_hash")
+            if stored_hash and secrets.compare_digest(str(stored_hash), token_hash):
+                if float(user.get("reset_token_expires") or 0) > _now_ts():
+                    target_key = key
+                break
+        if not target_key:
+            return JSONResponse({"error": "Link invalido ou expirado. Solicite uma nova redefinicao."}, status_code=400)
+
+        user = _admin_users[target_key]
+        hash_value, salt_hex = _new_password(new_password)
+        user["password_hash"] = hash_value
+        user["salt"] = salt_hex
+        user["reset_token_hash"] = None
+        user["reset_token_expires"] = None
+        user["failed_attempts"] = 0
+        user["locked_until"] = None
+        user["updated_at"] = _now_ts()
+        _admin_users[target_key] = user
+        _write_json(USERS_FILE, _admin_users)
+
+    with _admin_sessions_lock:
+        stale = [t for t, s in _admin_sessions.items() if s.get("username") == target_key]
+        for t in stale:
+            _admin_sessions.pop(t, None)
+
+    _append_audit("password_reset_success", actor=target_key, target=target_key, request=request)
+    return JSONResponse({"status": "ok", "message": "Senha redefinida com sucesso. Faca login com a nova senha."})
+
+
+@app.post("/api/admin/users/authenticate")
+def api_admin_authenticate(payload: AdminAuthenticatePayload, request: Request):
+    # Alias legado (usado por integracoes antigas). Segue o mesmo fluxo de /api/auth/login.
+    user, error = _authenticate_user(payload.username, payload.password, request)
+    if error:
+        return error
+    return _login_response(user)
 
 
 @app.post("/api/admin/users/logout")
 def api_admin_logout(request: Request):
-    token = str(request.headers.get(ADMIN_SESSION_HEADER) or "").strip()
-    if token:
+    return _logout_response(request)
+
+
+@app.get("/api/admin/users/pending")
+def api_admin_users_pending(request: Request):
+    actor, error = _admin_actor(request, require_admin=True)
+    if error:
+        return error
+    with _admin_users_lock:
+        pending = [_public_user(u) for u in _admin_users.values() if str(u.get("status") or "") == "pending"]
+    pending.sort(key=lambda u: u.get("created_at") or "")
+    return JSONResponse({"actor": _public_user(actor), "count": len(pending), "users": pending})
+
+
+@app.get("/api/admin/audit")
+def api_admin_audit(request: Request, limit: int = 200):
+    actor, error = _admin_actor(request, require_admin=True)
+    if error:
+        return error
+    entries = _read_audit_tail(min(max(int(limit or 200), 1), 1000))
+    return JSONResponse({"actor": _public_user(actor), "count": len(entries), "entries": entries})
+
+
+def _set_user_status(
+    username: str,
+    new_status: str,
+    actor: dict[str, Any],
+    role_override: str | None = None,
+) -> tuple[dict[str, Any] | None, JSONResponse | None]:
+    target = str(username or "").strip().lower()
+    with _admin_users_lock:
+        user = _admin_users.get(target)
+        if not user:
+            return None, JSONResponse({"error": "Usuario nao encontrado."}, status_code=404)
+        if role_override is not None:
+            role = str(role_override).strip().lower()
+            if role not in {"admin", "operator", "viewer"}:
+                return None, JSONResponse({"error": "Perfil invalido. Use admin, operator ou viewer."}, status_code=400)
+            user["role"] = role
+        user["status"] = new_status
+        user["is_active"] = new_status == "approved"
+        if new_status == "approved":
+            user["approved_by"] = actor.get("username")
+            user["approved_at"] = _now_ts()
+            user["failed_attempts"] = 0
+            user["locked_until"] = None
+        user["updated_at"] = _now_ts()
+        _admin_users[target] = user
+        _write_json(USERS_FILE, _admin_users)
+        updated = dict(user)
+
+    if new_status in {"blocked", "rejected"}:
         with _admin_sessions_lock:
-            _admin_sessions.pop(token, None)
-    return JSONResponse({"status": "ok"})
+            stale = [t for t, s in _admin_sessions.items() if s.get("username") == target]
+            for t in stale:
+                _admin_sessions.pop(t, None)
+    return updated, None
+
+
+@app.post("/api/admin/users/{username}/approve")
+def api_admin_users_approve(username: str, request: Request, payload: AdminApprovalActionPayload | None = None):
+    actor, error = _admin_actor(request, require_admin=True)
+    if error:
+        return error
+    role_override = payload.role if payload else None
+    updated, error = _set_user_status(username, "approved", actor, role_override=role_override)
+    if error:
+        return error
+    _append_audit("approve", actor=actor.get("username"), target=username, request=request)
+    _notify_user_approved(updated)
+    return JSONResponse({"status": "approved", "user": _public_user(updated)})
+
+
+@app.post("/api/admin/users/{username}/reject")
+def api_admin_users_reject(username: str, request: Request):
+    actor, error = _admin_actor(request, require_admin=True)
+    if error:
+        return error
+    updated, error = _set_user_status(username, "rejected", actor)
+    if error:
+        return error
+    _append_audit("reject", actor=actor.get("username"), target=username, request=request)
+    return JSONResponse({"status": "rejected", "user": _public_user(updated)})
+
+
+@app.post("/api/admin/users/{username}/block")
+def api_admin_users_block(username: str, request: Request):
+    actor, error = _admin_actor(request, require_admin=True)
+    if error:
+        return error
+    if str(username or "").strip().lower() == str(actor.get("username") or "").lower():
+        return JSONResponse({"error": "Nao e possivel bloquear a propria sessao."}, status_code=400)
+    updated, error = _set_user_status(username, "blocked", actor)
+    if error:
+        return error
+    _append_audit("block", actor=actor.get("username"), target=username, request=request)
+    return JSONResponse({"status": "blocked", "user": _public_user(updated)})
+
+
+@app.post("/api/admin/users/{username}/unblock")
+def api_admin_users_unblock(username: str, request: Request):
+    actor, error = _admin_actor(request, require_admin=True)
+    if error:
+        return error
+    updated, error = _set_user_status(username, "approved", actor)
+    if error:
+        return error
+    _append_audit("unblock", actor=actor.get("username"), target=username, request=request)
+    return JSONResponse({"status": "approved", "user": _public_user(updated)})
 
 
 @app.get("/api/admin/users")
@@ -3203,31 +3894,46 @@ def api_admin_create_user(request: Request, payload: AdminCreateUserPayload):
     password = str(payload.password or "")
     role = str(payload.role or "operator").strip().lower()
 
-    if not re.fullmatch(r"[a-z0-9_.-]{3,64}", username):
-        return JSONResponse({"error": "Username invalido. Use 3-64 chars [a-z0-9_.-]."}, status_code=400)
+    if not re.fullmatch(r"[a-z0-9_.@-]{3,64}", username):
+        return JSONResponse({"error": "Username invalido. Use 3-64 chars [a-z0-9_.@-]."}, status_code=400)
     if len(password) < 6:
         return JSONResponse({"error": "Senha deve ter ao menos 6 caracteres."}, status_code=400)
-    if role not in {"admin", "operator"}:
-        return JSONResponse({"error": "Perfil invalido. Use admin ou operator."}, status_code=400)
+    if role not in {"admin", "operator", "viewer"}:
+        return JSONResponse({"error": "Perfil invalido. Use admin, operator ou viewer."}, status_code=400)
 
     with _admin_users_lock:
         if username in _admin_users:
             return JSONResponse({"error": "Usuario ja existe."}, status_code=409)
         hash_value, salt_hex = _new_password(password)
         now = _now_ts()
+        is_active = bool(payload.is_active)
+        # Usuario criado diretamente por um admin ja nasce aprovado/bloqueado
+        # conforme o campo is_active (nao passa pela fila de aprovacao).
         _admin_users[username] = {
             "username": username,
+            "email": username if "@" in username else None,
             "full_name": str(payload.full_name or "").strip() or None,
             "role": role,
-            "is_active": bool(payload.is_active),
+            "is_active": is_active,
+            "status": "approved" if is_active else "blocked",
             "password_hash": hash_value,
             "salt": salt_hex,
             "created_at": now,
             "updated_at": now,
+            "approved_by": actor.get("username") if is_active else None,
+            "approved_at": now if is_active else None,
+            "failed_attempts": 0,
+            "locked_until": None,
+            "last_login_at": None,
+            "reset_token_hash": None,
+            "reset_token_expires": None,
+            "self_registered": False,
+            "domain_auto_approved": False,
         }
         _write_json(USERS_FILE, _admin_users)
         created = dict(_admin_users[username])
 
+    _append_audit("admin_create_user", actor=actor.get("username"), target=username, request=request)
     return JSONResponse({"status": "created", "actor": _public_user(actor), "user": _public_user(created)})
 
 
@@ -3245,8 +3951,8 @@ def api_admin_update_user(request: Request, username: str, payload: AdminUpdateU
 
         if payload.role is not None:
             role = str(payload.role).strip().lower()
-            if role not in {"admin", "operator"}:
-                return JSONResponse({"error": "Perfil invalido. Use admin ou operator."}, status_code=400)
+            if role not in {"admin", "operator", "viewer"}:
+                return JSONResponse({"error": "Perfil invalido. Use admin, operator ou viewer."}, status_code=400)
             user["role"] = role
         if payload.full_name is not None:
             user["full_name"] = str(payload.full_name).strip() or None
@@ -3254,6 +3960,10 @@ def api_admin_update_user(request: Request, username: str, payload: AdminUpdateU
             if target == "admin" and payload.is_active is False:
                 return JSONResponse({"error": "Nao e permitido desativar o admin padrao."}, status_code=400)
             user["is_active"] = bool(payload.is_active)
+            user["status"] = "approved" if payload.is_active else "blocked"
+            if payload.is_active:
+                user["failed_attempts"] = 0
+                user["locked_until"] = None
         if payload.new_password is not None:
             if len(payload.new_password) < 6:
                 return JSONResponse({"error": "Nova senha deve ter ao menos 6 caracteres."}, status_code=400)
@@ -3266,6 +3976,7 @@ def api_admin_update_user(request: Request, username: str, payload: AdminUpdateU
         _write_json(USERS_FILE, _admin_users)
         updated = dict(user)
 
+    _append_audit("admin_update_user", actor=actor.get("username"), target=target, request=request)
     return JSONResponse({"status": "updated", "actor": _public_user(actor), "user": _public_user(updated)})
 
 
@@ -3292,6 +4003,7 @@ def api_admin_delete_user(request: Request, username: str):
         for token in stale:
             _admin_sessions.pop(token, None)
 
+    _append_audit("admin_delete_user", actor=actor.get("username"), target=target, request=request)
     return JSONResponse({"status": "deleted", "username": target})
 
 
@@ -3324,6 +4036,21 @@ def api_functions_check():
     elif summary["warn"] > 0:
         status = "warn"
     return JSONResponse({"status": status, "summary": summary, "checks": checks})
+
+
+@app.get("/login", response_class=HTMLResponse)
+def login_page(request: Request):
+    if _valid_session_user(request):
+        return RedirectResponse(url="/", status_code=303)
+    return templates.TemplateResponse(
+        "login.html",
+        {
+            "request": request,
+            "assets_version": _assets_version(),
+            "system_name": RESULT_SYSTEM_NAME,
+            "corporate_domains": ", ".join(sorted(d for d in _corporate_domains() if d)),
+        },
+    )
 
 
 @app.get("/", response_class=HTMLResponse)
