@@ -2420,6 +2420,107 @@ def _logout_platform_user() -> None:
     _clear_auth_state()
 
 
+def _register_platform_user(full_name: str, email: str, password: str) -> tuple[bool, str, str]:
+    """Chama o autocadastro da API. Retorna (sucesso, status, mensagem).
+
+    status e "approved" (dominio corporativo, sessao ja aberta), "pending"
+    (aguardando aprovacao) ou "" quando sucesso=False.
+    """
+    ok, status_code, data, message = _request_json(
+        "POST",
+        "/api/auth/register",
+        payload={"full_name": full_name, "email": email, "password": password},
+        timeout=8,
+    )
+    if not ok:
+        return False, "", message or "Nao foi possivel concluir o cadastro."
+
+    status = str(data.get("status") or "")
+    if status == "approved":
+        user_payload = data.get("user")
+        session_token = str(data.get("session_token") or "").strip()
+        if isinstance(user_payload, dict) and session_token:
+            st.session_state.app_authenticated = True
+            st.session_state.current_user = user_payload
+            st.session_state.user_session_token = session_token
+            st.session_state.session_expires_in = int(data.get("expires_in_seconds") or 0)
+        return True, "approved", "Cadastro aprovado automaticamente."
+
+    return True, "pending", str(
+        data.get("message") or "Cadastro recebido. Aguarde a aprovacao de um administrador."
+    )
+
+
+def _request_password_reset(email: str) -> tuple[bool, str]:
+    generic = "Se o e-mail estiver cadastrado, enviaremos instrucoes de redefinicao."
+    ok, status_code, data, message = _request_json(
+        "POST",
+        "/api/auth/forgot-password",
+        payload={"email": email},
+        timeout=8,
+    )
+    if not ok:
+        return False, message or generic
+    return True, str(data.get("message") or generic)
+
+
+def _submit_password_reset(token: str, new_password: str) -> tuple[bool, str]:
+    ok, status_code, data, message = _request_json(
+        "POST",
+        "/api/auth/reset-password",
+        payload={"token": token, "new_password": new_password},
+        timeout=8,
+    )
+    if not ok:
+        return False, message or "Link invalido ou expirado. Solicite uma nova redefinicao."
+    return True, str(data.get("message") or "Senha redefinida com sucesso. Faca login com a nova senha.")
+
+
+def _password_looks_strong(password: str) -> bool:
+    return len(password) >= 8 and bool(re.search(r"[A-Za-z]", password)) and bool(re.search(r"\d", password))
+
+
+def _handle_password_reset_flow() -> None:
+    """Link de redefinicao vindo do e-mail chega na raiz como
+    ?mode=reset&token=... (a UI Streamlit nao tem roteamento por caminho).
+    Se presente, mostra so o formulario de nova senha e para a execucao.
+    """
+    try:
+        mode = str(st.query_params.get("mode", "")).strip().lower()
+        token = str(st.query_params.get("token", "")).strip()
+    except Exception:
+        mode, token = "", ""
+    if mode != "reset" or not token:
+        return
+
+    st.title("Redefinir senha")
+    st.caption("Defina uma nova senha para a sua conta.")
+    with st.form("reset_password_form"):
+        new_password = st.text_input("Nova senha", type="password")
+        new_password_confirm = st.text_input("Confirmar nova senha", type="password")
+        submit = st.form_submit_button("Redefinir senha")
+
+    if submit:
+        if new_password != new_password_confirm:
+            st.error("As senhas informadas nao coincidem.")
+        elif not _password_looks_strong(new_password):
+            st.error("A senha deve ter ao menos 8 caracteres, incluindo letras e numeros.")
+        else:
+            ok, message = _submit_password_reset(token, new_password)
+            if ok:
+                st.success(message)
+                st.session_state["_reset_done"] = True
+            else:
+                st.error(message)
+
+    if st.session_state.get("_reset_done") and st.button("Ir para o login"):
+        st.session_state.pop("_reset_done", None)
+        st.query_params.clear()
+        st.rerun()
+
+    st.stop()
+
+
 def _session_user() -> dict[str, object]:
     payload = st.session_state.get("current_user")
     if isinstance(payload, dict):
@@ -2490,10 +2591,57 @@ def _require_login() -> None:
 
     st.title("Login")
     st.caption("Acesso ao painel da plataforma")
-    with st.form("login_form"):
-        user = st.text_input("Usuario")
-        password = st.text_input("Senha", type="password")
-        submit = st.form_submit_button("Entrar")
+
+    tab_login, tab_register, tab_forgot = st.tabs(["Entrar", "Criar conta", "Esqueci a senha"])
+
+    with tab_login:
+        with st.form("login_form"):
+            user = st.text_input("E-mail ou usuario")
+            password = st.text_input("Senha", type="password")
+            submit = st.form_submit_button("Entrar")
+
+    with tab_register:
+        st.caption(
+            "E-mails do dominio corporativo sao aprovados automaticamente. "
+            "Outros dominios ficam pendentes de aprovacao por um administrador."
+        )
+        with st.form("register_form"):
+            reg_name = st.text_input("Nome completo")
+            reg_email = st.text_input("E-mail")
+            reg_password = st.text_input("Senha", type="password", help="Minimo 8 caracteres, com letras e numeros")
+            reg_password_confirm = st.text_input("Confirmar senha", type="password")
+            reg_submit = st.form_submit_button("Criar conta")
+
+        if reg_submit:
+            if not reg_name.strip() or not reg_email.strip() or not reg_password:
+                st.error("Preencha nome, e-mail e senha.")
+            elif reg_password != reg_password_confirm:
+                st.error("As senhas informadas nao coincidem.")
+            elif not _password_looks_strong(reg_password):
+                st.error("A senha deve ter ao menos 8 caracteres, incluindo letras e numeros.")
+            else:
+                reg_ok, reg_status, reg_message = _register_platform_user(
+                    reg_name.strip(), reg_email.strip(), reg_password
+                )
+                if not reg_ok:
+                    st.error(reg_message)
+                elif reg_status == "approved":
+                    st.rerun()
+                else:
+                    st.success(reg_message)
+
+    with tab_forgot:
+        st.caption("Informe o e-mail da sua conta. Se ele existir, enviaremos um link para redefinir a senha.")
+        with st.form("forgot_password_form"):
+            forgot_email = st.text_input("E-mail cadastrado")
+            forgot_submit = st.form_submit_button("Enviar link de redefinicao")
+
+        if forgot_submit:
+            if not forgot_email.strip():
+                st.error("Informe o e-mail cadastrado.")
+            else:
+                _reset_ok, reset_message = _request_password_reset(forgot_email.strip())
+                st.info(reset_message)
 
     if submit:
         username = user.strip()
@@ -3565,6 +3713,7 @@ def _render_native_panel() -> None:
             st.rerun()
 
 _install_dom_integrity_guard()
+_handle_password_reset_flow()
 _require_login()
 _render_shell_css()
 if _current_theme() == THEME_LIGHT:

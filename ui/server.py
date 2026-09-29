@@ -1830,7 +1830,12 @@ async def auth_gate_middleware(request: Request, call_next):
         return await call_next(request)
 
     if not session_user:
-        return RedirectResponse(url="/login", status_code=303)
+        # Preserva query string (ex.: ?mode=reset&token=...) para o link de
+        # redefinicao de senha continuar funcionando quando abre direto na raiz.
+        target = "/login"
+        if request.url.query:
+            target = f"{target}?{request.url.query}"
+        return RedirectResponse(url=target, status_code=303)
     return await call_next(request)
 
 
@@ -3699,7 +3704,11 @@ def api_auth_forgot_password(payload: AuthForgotPasswordPayload, request: Reques
         _write_json(USERS_FILE, _admin_users)
 
     base_url = APP_PUBLIC_BASE_URL.strip() or str(request.base_url).rstrip("/")
-    reset_link = f"{base_url}/login?mode=reset&token={raw_token}"
+    # Caminho raiz (nao /login): a UI publica real (Streamlit, ui_streamlit/app.py)
+    # nao tem roteamento por caminho, so por query string na raiz. O console
+    # HTML (/login) tambem le mode/token na raiz e e redirecionado la (ver
+    # auth_gate_middleware), entao um unico link serve os dois front-ends.
+    reset_link = f"{base_url}/?mode=reset&token={raw_token}"
     body = (
         f"Recebemos uma solicitacao para redefinir sua senha no {RESULT_SYSTEM_NAME}.\n\n"
         f"Se foi voce, clique no link abaixo (valido por {AUTH_PASSWORD_RESET_TTL_MINUTES} minutos):\n\n"

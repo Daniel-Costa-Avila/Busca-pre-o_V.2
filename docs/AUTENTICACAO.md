@@ -1,11 +1,31 @@
 # Login, autocadastro e controle de acesso
 
-A partir desta versao, a plataforma exige login por usuario para qualquer tela
-(`/`, `/status/*`, `/results/*`, downloads e todas as rotas `/api/*`). O antigo
-`API_TOKEN` compartilhado continua funcionando **apenas** para automacoes que
-chamam `/api/*` diretamente (ex.: `tools/pm_client.py`, `cloud_relay`) — ele
-sozinho nao abre mais o painel (`/`) para uma pessoa. Isso fecha o problema de
-um link/token vazado dar acesso a quem nao tem cadastro aprovado.
+Existem **dois front-ends** neste projeto, os dois usando a mesma API/mesmo
+cadastro de usuarios (`ui/server.py`, `runs/admin_users.json`):
+
+- **Console HTML** (`ui/server.py`, porta 8000 local): tela em `/login`,
+  paginas em `/`, `/status/*`, `/results/*`, downloads e todas as rotas
+  `/api/*`. Exige login por usuario desde esta versao; o antigo `API_TOKEN`
+  compartilhado continua valendo **apenas** para automacoes que chamam
+  `/api/*` diretamente (ex.: `tools/pm_client.py`, `cloud_relay`) — sozinho ele
+  nao abre mais o painel (`/`) para uma pessoa.
+- **UI Streamlit** (`ui_streamlit/app.py`, porta 8501 local) — **e a que fica
+  publicada em https://buscapreco.promarketing.ind.br/** atras do tunel
+  Cloudflare. Ganhou as mesmas abas de Entrar/Criar conta/Esqueci a senha,
+  chamando a mesma API. So fica ativo com `PASSWORD_AUTH_ENABLED=1` no `.env`
+  (sem essa variavel, `_require_login()` deixa qualquer visitante entrar sem
+  senha — era esse o buraco de seguranca original).
+
+As duas telas fecham o mesmo problema: um link/token vazado nao dava acesso a
+quem nao tinha cadastro aprovado.
+
+`APP_PUBLIC_BASE_URL` (no `.env`) precisa apontar para o dominio publico real
+(`https://buscapreco.promarketing.ind.br`, sem barra no final). E usado para
+montar o link de "esqueci minha senha" no e-mail; sem isso o link sairia com
+`127.0.0.1`, que so funciona localmente. O link aponta para a raiz
+(`/?mode=reset&token=...`) porque a UI Streamlit nao tem roteamento por
+caminho, so por query string — o console HTML tambem entende esse formato na
+raiz e redireciona para `/login?mode=reset&token=...` mantendo a query string.
 
 ## Fluxo do usuario
 
@@ -90,5 +110,8 @@ Outras variaveis relacionadas (todas opcionais, com valores padrao razoaveis):
   do servidor.
 - `tools/pm_client.py` e `cloud_relay` continuam autenticando via
   `Authorization: Bearer <API_TOKEN>` normalmente nas rotas `/api/*`.
-- A tela Streamlit legada (`ui_streamlit/app.py`) tem seu proprio mecanismo
-  antigo (`PASSWORD_AUTH_ENABLED`) e nao foi alterada por esta mudanca.
+- A tela Streamlit (`ui_streamlit/app.py`) reaproveita o mecanismo antigo
+  (`PASSWORD_AUTH_ENABLED`) que ja existia la, mas agora chama o autocadastro,
+  aprovacao por dominio e recuperacao de senha reais em vez do login basico
+  legado (`APP_AUTH_USER`/`APP_AUTH_PASSWORD`, que so serve mais como
+  fallback se essas variaveis estiverem definidas).
