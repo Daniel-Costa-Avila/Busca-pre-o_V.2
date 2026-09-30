@@ -4,6 +4,11 @@ const axiosInstance = axios.create({
   baseURL: 'https://api.universities.com.br',
 });
 
+const fallbackAxiosInstance = axios.create({
+  baseURL: 'https://raw.githubusercontent.com',
+  timeout: 15000,
+});
+
 const filterUniversitiesResponse = (university) => {
   const {
     id,
@@ -37,7 +42,33 @@ const filterUniversitiesResponse = (university) => {
 export const getUniversities = async () => {
   const endpoint = '/universities';
 
-  const { data: body } = await axiosInstance.get(endpoint);
+  let body;
+
+  try {
+    ({ data: body } = await axiosInstance.get(endpoint));
+  } catch (error) {
+    const { data: allUniversities } = await fallbackAxiosInstance.get(
+      '/Hipo/university-domains-list/master/world_universities_and_domains.json'
+    );
+
+    const fallbackBody = allUniversities.filter(
+      (university) => university.alpha_two_code === 'BR'
+    );
+
+    body = fallbackBody.map((university) => ({
+      id: university.domains?.[0] || university.name,
+      full_name: university.name,
+      name: university.name,
+      ibge: null,
+      city: null,
+      uf: null,
+      zipcode: null,
+      street: null,
+      number: null,
+      neighborhood: null,
+      phone: null,
+    }));
+  }
 
   return body.map(filterUniversitiesResponse);
 };
@@ -45,7 +76,17 @@ export const getUniversities = async () => {
 export const getUniversitiesById = async (id) => {
   const endpoint = `/universities/${id}`;
 
-  const { data: body } = await axiosInstance.get(endpoint);
+  let body;
+
+  try {
+    ({ data: body } = await axiosInstance.get(endpoint));
+  } catch (error) {
+    const universities = await getUniversities();
+    return (
+      universities.find((university) => String(university.id) === String(id)) ||
+      null
+    );
+  }
 
   const data = filterUniversitiesResponse(body);
 
