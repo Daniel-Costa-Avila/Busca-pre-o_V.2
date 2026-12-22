@@ -1799,9 +1799,10 @@ async def auth_gate_middleware(request: Request, call_next):
       valida (cookie httponly). O antigo API_TOKEN compartilhado, sozinho, nao abre
       mais o painel — isso fecha o buraco de seguranca de um link/token vazado dar
       acesso a quem nao tem cadastro aprovado.
-    - Rotas /api/*: aceitam sessao de usuario OU o API_TOKEN via header
-      Authorization/`?api_token=` (mantido para integracoes/automacoes existentes,
-      ex.: tools/pm_client.py, cloud_relay).
+    - Rotas /api/* e /download/*: aceitam sessao de usuario OU o API_TOKEN via
+      header Authorization/`?api_token=`. Isso permite que a UI interna obtenha
+      arquivos para o botao de download sem tornar as demais paginas HTML
+      acessiveis com o token.
     - Requisicoes que alteram estado (POST/PUT/PATCH/DELETE) autenticadas por
       sessao de usuario tambem exigem o header x-csrf-token (double-submit cookie),
       para que um cookie de sessao roubado por CSRF nao baste.
@@ -1816,7 +1817,7 @@ async def auth_gate_middleware(request: Request, call_next):
         provided_token = _extract_token(request)
         api_token_ok = bool(provided_token and secrets.compare_digest(provided_token, API_TOKEN))
 
-    if path.startswith("/api/"):
+    if path.startswith("/api/") or path.startswith("/download/"):
         if not session_user and not api_token_ok:
             return JSONResponse({"error": "Nao autenticado. Faca login."}, status_code=401)
         if session_user and request.method.upper() in {"POST", "PUT", "PATCH", "DELETE"}:

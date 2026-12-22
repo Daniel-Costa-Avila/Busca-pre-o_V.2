@@ -2270,14 +2270,25 @@ def _request_form(
 def _download_bytes(path: str, timeout: int = 60) -> tuple[bool, bytes, str]:
     url = f"{API_BASE}{path}"
     try:
-        resp = requests.get(url, headers=_api_headers(include_user_session=False), timeout=timeout)
+        resp = requests.get(
+            url,
+            headers=_api_headers(include_user_session=False),
+            timeout=timeout,
+            allow_redirects=False,
+        )
     except Exception as exc:
         return False, b"", f"Falha de conexao com {url}: {type(exc).__name__}: {exc}"
 
     if resp.status_code >= 400:
         return False, b"", f"HTTP {resp.status_code}: {(resp.text or '').strip()[:400]}"
 
-    return True, resp.content or b"", ""
+    content = resp.content or b""
+    content_type = (resp.headers.get("content-type") or "").lower()
+    expected_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    if not content_type.startswith(expected_type) or not content.startswith(b"PK\x03\x04"):
+        return False, b"", "O servidor nao retornou uma planilha XLSX valida."
+
+    return True, content, ""
 
 
 def _build_template_xlsx_bytes() -> tuple[bool, bytes, str]:

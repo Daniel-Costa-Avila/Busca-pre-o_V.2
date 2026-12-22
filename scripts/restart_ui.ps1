@@ -26,6 +26,24 @@ $pythonExe = Join-Path $appDirectory '.venv\Scripts\python.exe'
 $uiOutputLog = Join-Path $runtimeDirectory 'ui-output.log'
 $uiErrorLog = Join-Path $runtimeDirectory 'ui-error.log'
 $healthUrl = "http://127.0.0.1:$UiPort/_stcore/health"
+$envFile = Join-Path $appDirectory '.env'
+
+function Import-Environment {
+  if (-not (Test-Path -LiteralPath $envFile)) { throw '.env nao encontrado.' }
+  foreach ($line in Get-Content -LiteralPath $envFile) {
+    if ($line -match '^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$') {
+      [Environment]::SetEnvironmentVariable(
+        $Matches[1],
+        $Matches[2].Trim().Trim('"').Trim("'"),
+        'Process'
+      )
+    }
+  }
+}
+
+# A UI precisa receber o mesmo ambiente da API, incluindo API_TOKEN e a
+# configuracao temporaria de autenticacao definida no .env.
+Import-Environment
 
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
